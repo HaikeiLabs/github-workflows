@@ -18,10 +18,14 @@ test('activeProfileJobs: queued or running jobs of the profile in every watched 
     'GET /repos/o/a/actions/runs?status=in_progress&per_page=100': runs([1, 7]),
     'GET /repos/o/a/actions/runs?status=queued&per_page=100': runs([]),
     'GET /repos/o/a/actions/runs?status=waiting&per_page=100': runs([]),
+    'GET /repos/o/a/actions/runs?status=pending&per_page=100': runs([]),
+    'GET /repos/o/a/actions/runs?status=requested&per_page=100': runs([]),
     'GET /repos/o/a/actions/runs/1/jobs?filter=latest&per_page=100': jobs(['eval (glm 1/1)', 'in_progress'], ['eval (qwen 1/2)', 'in_progress']),
     'GET /repos/o/b/actions/runs?status=in_progress&per_page=100': runs([]),
     'GET /repos/o/b/actions/runs?status=queued&per_page=100': runs([2]),
     'GET /repos/o/b/actions/runs?status=waiting&per_page=100': runs([]),
+    'GET /repos/o/b/actions/runs?status=pending&per_page=100': runs([]),
+    'GET /repos/o/b/actions/runs?status=requested&per_page=100': runs([]),
     'GET /repos/o/b/actions/runs/2/jobs?filter=latest&per_page=100': jobs(['eval (glm 1/1)', 'completed'], ['x / slice (glm 2/4)', 'queued']),
   });
   const found = await activeProfileJobs({ api, repos: ['o/a', 'o/b'], profile: 'glm', selfRunId: 7 });
@@ -32,4 +36,19 @@ test('activeProfileJobs: queued or running jobs of the profile in every watched 
 test('activeProfileJobs: an API error is not "no conflict"', async () => {
   const api = fakeApi({});
   await assert.rejects(activeProfileJobs({ api, repos: ['o/private'], profile: 'glm', selfRunId: 1 }), /o\/private/);
+});
+
+test('activeProfileJobs: pages through a run with more than 100 jobs', async () => {
+  const many = Array.from({ length: 100 }, (_, i) => [`eval (other ${i + 1}/120)`, 'in_progress']);
+  const api = fakeApi({
+    'GET /repos/o/a/actions/runs?status=in_progress&per_page=100': runs([3]),
+    'GET /repos/o/a/actions/runs?status=queued&per_page=100': runs([]),
+    'GET /repos/o/a/actions/runs?status=waiting&per_page=100': runs([]),
+    'GET /repos/o/a/actions/runs?status=pending&per_page=100': runs([]),
+    'GET /repos/o/a/actions/runs?status=requested&per_page=100': runs([]),
+    'GET /repos/o/a/actions/runs/3/jobs?filter=latest&per_page=100': jobs(...many),
+    'GET /repos/o/a/actions/runs/3/jobs?filter=latest&per_page=100&page=2': jobs(['eval (glm 1/1)', 'queued']),
+  });
+  const found = await activeProfileJobs({ api, repos: ['o/a'], profile: 'glm', selfRunId: 1 });
+  assert.deepEqual(found.map((j) => j.name), ['eval (glm 1/1)']);
 });

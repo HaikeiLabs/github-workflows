@@ -33,9 +33,9 @@ Why slices: a nightly sweep starts every suite × model × repeat at once. That 
 
 ### How a run works
 
-1. **plan** lists the slice artifacts of the last 72 hours. For each model profile it splits the suites into `slices` (default 8) and picks the slice that ran longest ago, if one is due. With `passes-per-day: 3` every case of a profile runs about three times a day. Nothing is kept between runs except those artifacts, so a late, dropped or deferred cron run never skips a slice: the next run picks it up.
+1. **plan** lists the slice artifacts of the last 72 hours. For each model profile it splits the suites into `slices` (default 8) and picks the slice that ran longest ago, if one is due. With `passes-per-day: 3` every case of a profile runs about three times a day. A run takes at most one slice per profile, so `slices` × `passes-per-day` can be at most 24. Nothing is kept between runs except those artifacts, so a late, dropped or deferred cron run never skips a slice: the next run picks it up.
 2. **slice** runs each picked slice in its own job (`slice (<profile> <k>/<n>)`) and uploads `slice.json` with the result of every case.
-3. **score** adds up all slices of the last 24 hours per suite × profile, writes a table to the run summary, and opens, updates or closes one `Agent evals below 90% (rolling 24h)` issue. A suite × profile is decided once every case has run in the window. A gating profile with no score at all for 36 hours also opens the issue. A changed suite (any file in it) starts a fresh score.
+3. **score** adds up all slices of the last 24 hours per suite × profile, writes a table to the run summary, and opens, updates or closes one `Agent evals below 90% (rolling 24h)` issue. A suite × profile is decided once every case has run in the window. A gating suite × profile where no version of the suite has run for 36 hours also opens the issue; that check starts 36 hours after the profile's first slice. A changed suite (any file in it) starts a fresh score, and has 36 hours to run its new version.
 
 Agent suites (`kind: agent`) are JSON files with `cases[].id`, graded by the agentware eval runner. A slice is a set of whole suites. Skill suites (`kind: skill`) are directories with `evals/evals.json`, graded by a skills runner that takes `--cases`. A slice is a range of cases.
 
@@ -68,7 +68,9 @@ It then runs at most one slice per listed hour, and only when no job of that pro
 
 Give each repository that shares the account its own hours. A run can read the jobs of a public repository with its own token, but not of a private one. So the repositories can't see a private repository's jobs: keep its hours apart from the others, with an empty hour after its block for late cron runs.
 
-Its passes per day are its hours divided by its slices. For example, `"hours": "1,6,11", "slices": 1` runs every case three times a day.
+Its passes per day are its hours divided by its slices, and it needs at least as many hours as slices. For example, `"hours": "1,6,11", "slices": 1` runs every case three times a day. A deferred hour postpones that slice, so give it a spare hour if every case must run each day.
+
+The check protects the rotation from other jobs, not the other way round. A pull request gate that uses the same profile should run the same check before it starts (`node .github/scripts/agent-evals/cli.mjs gate`, with `PROFILE`, `EVAL_RATE_LIMITED_PROFILES` and `GITHUB_TOKEN` set). Otherwise a gate that starts after a slice's check runs alongside the slice. Two profile names for the same model and account are not matched, so give each such model one profile name.
 
 ### Calling it
 
@@ -119,6 +121,8 @@ jobs:
       hour: ${{ inputs.hour }}
       only-profiles: ${{ inputs.only-profiles }}
 ```
+
+Keep the `concurrency` block: it runs one rotation at a time, so two runs never take the same slice or open two issues. Slice jobs run on Linux runners with bash 4 or later.
 
 Pin both `uses` and `workflows-ref` to the same commit SHA. Pin `grader-ref` to a commit SHA too. To try one slice by hand, run the workflow with `hour` set to one of a rate-limited profile's hours and `only-profiles` set to that profile.
 

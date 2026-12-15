@@ -10,19 +10,31 @@ export const jobUsesProfile = (name, profile) => String(name ?? '').includes(`($
 
 const ACTIVE = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
 
+const MAX_PAGES = 10;
+
+// Every item of a paged list endpoint; fails rather than reading a partial list.
+async function all(api, path, key) {
+  const items = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const doc = await api('GET', page === 1 ? path : `${path}&page=${page}`);
+    const list = doc[key] ?? [];
+    items.push(...list);
+    if (list.length < 100) return items;
+  }
+  throw new Error(`more than ${MAX_PAGES * 100} ${key} at ${path}`);
+}
+
 export async function activeProfileJobs({ api, repos, profile, selfRunId }) {
   const found = [];
   for (const repo of repos) {
     try {
       const runIds = new Set();
-      for (const status of ['in_progress', 'queued', 'waiting']) {
-        const page = await api('GET', `/repos/${repo}/actions/runs?status=${status}&per_page=100`);
-        for (const r of page.workflow_runs ?? []) runIds.add(r.id);
+      for (const status of ['in_progress', 'queued', 'waiting', 'pending', 'requested']) {
+        for (const r of await all(api, `/repos/${repo}/actions/runs?status=${status}&per_page=100`, 'workflow_runs')) runIds.add(r.id);
       }
       for (const runId of [...runIds].sort((a, b) => a - b)) {
         if (runId === selfRunId) continue;
-        const page = await api('GET', `/repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`);
-        for (const j of page.jobs ?? []) {
+        for (const j of await all(api, `/repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`, 'jobs')) {
           if (ACTIVE.has(j.status) && jobUsesProfile(j.name, profile)) found.push({ repo, runId, name: j.name, url: j.html_url });
         }
       }

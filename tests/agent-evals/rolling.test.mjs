@@ -53,9 +53,9 @@ test('rollingScore: sums runs over the 24h window; a cell is decided only when e
   assert.match(r.problems.join('\n'), /`s\/a` is below 90\.0% on `g` \(3\/4 runs/);
 });
 
-test('rollingScore: results for an older suite hash do not count; a gating cell unscored for 36h is a problem', () => {
-  // The rotation has run for over 36h (an old record arms the check).
-  const records = [rec('g', 1, 's/a', 'OLD', [[1, 1, 0], [2, 1, 0]]), rec('g', 1, 's/b', 'B', [[1, 1, 1]]), rec('g', 40, 's/b', 'B', [[1, 1, 1]])];
+test('rollingScore: a gating cell with no run of any version of its suite for 36h is a problem', () => {
+  // The profile has been in the rotation for over 36h (its oldest record arms the check).
+  const records = [rec('g', 1, 's/b', 'B', [[1, 1, 1]]), rec('g', 40, 's/b', 'B', [[1, 1, 1]])];
   const r = rollingScore({ records, now: NOW, current, profiles: ['g'], reportOnly: [], threshold: 0.9 });
   assert.equal(r.cells['s/a'].g.state, 'none');
   assert.equal(r.passed, false, 'unscored');
@@ -70,7 +70,7 @@ test('rollingScore: results for an older suite hash do not count; a gating cell 
 test('rollingScore: report-only profiles never fail; all decided and passing passes', () => {
   const records = [
     rec('g', 1, 's/a', 'A', [[1, 1, 1], [2, 1, 1]]), rec('g', 1, 's/b', 'B', [[1, 1, 1]]),
-    rec('r', 1, 's/a', 'A', [[1, 1, 0], [2, 1, 0]]), rec('g', 40, 's/b', 'B', [[1, 1, 1]]),
+    rec('r', 1, 's/a', 'A', [[1, 1, 0], [2, 1, 0]]), rec('g', 40, 's/b', 'B', [[1, 1, 1]]), rec('r', 40, 's/a', 'A', [[1, 1, 0]]),
   ];
   const r = rollingScore({ records, now: NOW, current, profiles: ['g', 'r'], reportOnly: ['r'], threshold: 0.9 });
   assert.equal(r.passed, true);
@@ -101,7 +101,23 @@ test('rollingScore: a rotation younger than 36h does not report missing scores y
   assert.deepEqual(r.problems, []);
   assert.equal(r.passed, true);
   assert.equal(r.decided, false, 'so the issue is neither opened nor closed');
+  // Passing firstSeen (from the artifact list) arms it without downloading old records.
+  assert.match(rollingScore({ records: young, now: NOW, current, profiles: ['g'], reportOnly: [], threshold: 0.9, firstSeen: { g: NOW - 40 * 3600e3 } }).problems.join('\n'), /`s\/a` has no score on `g`/);
   // Once the oldest slice is 36h old, a cell still without a score is a problem.
   const old = [...young, rec('g', 40, 's/b', 'B', [[1, 1, 1]])];
   assert.match(rollingScore({ records: old, now: NOW, current, profiles: ['g'], reportOnly: [], threshold: 0.9 }).problems.join('\n'), /`s\/a` has no score on `g`/);
+});
+
+test('rollingScore: an edited suite is not "missing" while its old version still has recent scores', () => {
+  const records = [rec('g', 40, 's/b', 'B', [[1, 1, 1]]), rec('g', 2, 's/a', 'OLD', [[1, 1, 1], [2, 1, 1]]), rec('g', 2, 's/b', 'B', [[1, 1, 1]])];
+  const r = rollingScore({ records, now: NOW, current, profiles: ['g'], reportOnly: [], threshold: 0.9 });
+  assert.equal(r.cells['s/a'].g.state, 'none');
+  assert.deepEqual(r.problems, []);
+  assert.equal(r.decided, false);
+});
+
+test('rollingScore: a newly added profile is not "missing" until it has been in the rotation for 36h', () => {
+  const records = [rec('g', 40, 's/a', 'A', [[1, 1, 1], [2, 1, 1]]), rec('g', 1, 's/a', 'A', [[1, 1, 1], [2, 1, 1]]), rec('g', 1, 's/b', 'B', [[1, 1, 1]])];
+  const r = rollingScore({ records, now: NOW, current, profiles: ['g', 'new'], reportOnly: [], threshold: 0.9 });
+  assert.deepEqual(r.problems, []);
 });

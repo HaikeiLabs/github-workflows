@@ -26,6 +26,14 @@ test('parseConfig: rejects bad JSON and unknown profiles with a message', () => 
   assert.throws(() => parseConfig({ kind: 'robot', suites: 'x', profiles: '["a"]' }), /kind/);
 });
 
+test('parseConfig: refuses a schedule that cannot cover every case within 24h', () => {
+  assert.throws(() => parseConfig({ kind: 'agent', suites: 'x', profiles: '["g"]', rateLimited: '{"g": {"hours": "1,6,11", "slices": 4}}' }),
+    /g: 4 slices need at least 4 hours, it has 3/);
+  assert.throws(() => parseConfig({ kind: 'agent', suites: 'x', profiles: '["a"]', slices: '{"a": 9}', passesPerDay: '3' }),
+    /a: 9 slices x 3 passes is 27 slice runs a day; one run an hour allows 24/);
+  parseConfig({ kind: 'agent', suites: 'x', profiles: '["a"]', slices: '{"a": 8}', passesPerDay: '3' });
+});
+
 test('planRun: one slice per due profile; the rate-limited profile only in its hour and with no conflict', async () => {
   const now = at('2026-12-15T08:07Z');
   const out = await planRun({ config, repoDir: repo, now, hour: 8, history: [], findConflicts: async () => [] });

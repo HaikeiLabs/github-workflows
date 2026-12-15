@@ -48,7 +48,16 @@ export function parseConfig({ kind, suites, profiles, reportOnly, slices, passes
     if (!Number.isInteger(n) || n < 1 || n > 999) throw new Error(`rate-limited-profiles.${p}.slices must be 1-999`);
     const watch = v?.watch ?? [];
     if (!Array.isArray(watch) || !watch.every((r) => REPO.test(r))) throw new Error(`rate-limited-profiles.${p}.watch must list owner/repo names`);
-    limited[p] = { hours: parseHours(v?.hours), slices: n, watch };
+    const hours = parseHours(v?.hours);
+    // One slice per hour: more slices than hours never covers every case in 24h.
+    if (n > hours.size) throw new Error(`rate-limited-profiles.${p}: ${n} slices need at least ${n} hours, it has ${hours.size}`);
+    limited[p] = { hours, slices: n, watch };
+  }
+  // A run takes at most one slice of a profile, and runs are hourly.
+  for (const p of list) {
+    if (limited[p]) continue;
+    const n = sl[p] ?? DEFAULT_SLICES;
+    if (n * passes > 24) throw new Error(`${p}: ${n} slices x ${passes} passes is ${n * passes} slice runs a day; one run an hour allows 24`);
   }
   const rn = json('runners', runners, { '*': 'ubuntu-latest' });
   if (!isObject(rn) || !Object.values(rn).every((l) => typeof l === 'string' && /^[A-Za-z0-9._-]+$/.test(l))) {

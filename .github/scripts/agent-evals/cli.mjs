@@ -20,6 +20,7 @@ import { makeApi, setOutput, summary, env } from './github.mjs';
 const HOUR = 3600 * 1000;
 // Slice history kept for the schedule: longer than any slice's interval.
 const HISTORY_HOURS = 72;
+const STALE_HOURS = 36;
 
 const repo = () => env('GITHUB_REPOSITORY');
 const runId = () => Number(env('GITHUB_RUN_ID', '0'));
@@ -54,6 +55,7 @@ async function plan() {
   if (only.length) cfg.profiles = cfg.profiles.filter((p) => only.includes(p));
   const gh = api();
   const history = await listSliceArtifacts({ api: gh, repo: repo(), kind: cfg.kind, since: now - HISTORY_HOURS * HOUR });
+  if (history.truncated) console.log("::warning::the artifact list ran out of pages before 72h: some slices may run early");
   const out = await planRun({
     config: cfg, repoDir: env('REPO_DIR', '.'), now, hour, history,
     findConflicts: (profile) => activeProfileJobs({ api: gh, repos: watchRepos(cfg, profile), profile, selfRunId: runId() }),
@@ -111,12 +113,24 @@ async function score() {
   if (!(threshold > 0 && threshold <= 1)) throw new Error(`threshold must be in (0, 1], got ${env('EVAL_THRESHOLD')}`);
   const gh = api();
   const { suites } = loadUnits({ repoDir: env('REPO_DIR', '.'), kind: cfg.kind, globs: cfg.suites });
+  // List 72h (cheap) to know when each profile first ran; download only the
+  // 36h the score reads.
   const artifacts = await listSliceArtifacts({ api: gh, repo: repo(), kind: cfg.kind, since: now - HISTORY_HOURS * HOUR });
-  const records = await readSliceRecords({ artifacts, download: (id) => gh.downloadArtifact(repo(), id) });
-  const result = rollingScore({ records, now, current: suites, profiles: cfg.profiles, reportOnly: cfg.reportOnly, threshold });
+  if (artifacts.truncated) console.log('::warning::the artifact list ran out of pages before 72h: older slices are not counted');
+  const firstSeen = {};
+  for (const a of artifacts) firstSeen[a.profile] = Math.min(firstSeen[a.profile] ?? Infinity, a.createdAt);
+  const recent = artifacts.filter((a) => a.createdAt >= now - STALE_HOURS * HOUR);
+  const records = await readSliceRecords({ artifacts: recent, download: (id) => gh.downloadArtifact(repo(), id) });
+  const result = rollingScore({ records, now, current: suites, profiles: cfg.profiles, reportOnly: cfg.reportOnly, threshold, staleHours: STALE_HOURS, firstSeen });
+  // A plan that fails stops every slice; say so in the report and the issue.
+  const planResult = env('PLAN_RESULT');
+  if (planResult && planResult !== 'success') {
+    result.problems.unshift(`this run's plan job ended ${planResult}: no slice ran (see the run)`);
+    result.passed = false;
+  }
   const body = renderReport({ score: result, profiles: cfg.profiles, reportOnly: cfg.reportOnly, threshold, kind: cfg.kind, runUrl: runUrl() });
   summary(body);
-  console.log(`${records.length} slice record(s) from ${artifacts.length} artifact(s); ${result.passed ? 'passing' : 'failing'}${result.decided ? '' : ', not every gating cell decided'}`);
+  console.log(`${records.length} slice record(s) from ${recent.length} of ${artifacts.length} artifact(s); ${result.passed ? 'passing' : 'failing'}${result.decided ? '' : ', not every gating cell decided'}`);
   if (env('EVAL_FILE_ISSUE', 'true') !== 'true') return;
   const title = env('EVAL_ISSUE_TITLE') || `Agent evals below ${Number((100 * threshold).toFixed(1))}% (rolling 24h)`;
   const action = await syncIssue({ api: gh, repo: repo(), kind: cfg.kind, title, score: result, body, runUrl: runUrl() });

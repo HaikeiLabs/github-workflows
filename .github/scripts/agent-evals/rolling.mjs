@@ -2,12 +2,13 @@
 // slices of the last 24 hours, for the suite's current content only.
 //
 // A cell is decided (pass or fail) once every case of the suite ran at least
-// once in the window; until then it is partial. A gating cell with no score
-// at all for 36 hours is a problem in itself, so a silently broken slice
-// cannot leave the issue closed; that check starts once the oldest record is
-// 36 hours old, so a new rotation does not open the issue on its first day.
-// Pass records of the last 36 hours or more. Report-only profiles are shown
-// but never fail.
+// once in the window; until then it is partial. A gating cell whose suite
+// (any version of it) has not run for 36 hours is a problem in itself, so a
+// silently broken slice cannot leave the issue closed. That check starts 36
+// hours after the profile's first slice (firstSeen: profile -> ms, by default
+// its oldest record), so neither a new rotation nor a new profile opens the
+// issue on its first day, and an edited suite has 36 hours to run its new
+// version. Report-only profiles are shown but never fail.
 
 const HOUR = 3600 * 1000;
 const BAD_SLICE = new Set(['unreachable', 'error', 'incomplete']);
@@ -16,7 +17,7 @@ const pct = (r) => `${(100 * r).toFixed(1)}%`;
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 'es'}`;
 const sliceWord = (n) => `${n} slice${n === 1 ? '' : 's'}`;
 
-export function rollingScore({ records, now, current, profiles, reportOnly = [], threshold, windowHours = 24, staleHours = 36 }) {
+export function rollingScore({ records, now, current, profiles, reportOnly = [], threshold, windowHours = 24, staleHours = 36, firstSeen }) {
   const ro = new Set(reportOnly);
   const since = now - windowHours * HOUR;
   const staleSince = now - staleHours * HOUR;
@@ -24,8 +25,9 @@ export function rollingScore({ records, now, current, profiles, reportOnly = [],
   const cells = {};
   const lastScored = {};
   const badSlices = {};
-  const oldest = Math.min(...records.map((r) => r.createdAt));
-  const staleArmed = oldest <= staleSince;
+  const first = { ...(firstSeen ?? {}) };
+  if (!firstSeen) for (const r of records) first[r.profile] = Math.min(first[r.profile] ?? Infinity, r.createdAt);
+  const armed = (p) => first[p] <= staleSince;
   for (const s of current) {
     cells[s.suite] = Object.fromEntries(profiles.map((p) => [p, { passed: 0, total: 0, ids: new Set(), passes: 0 }]));
     lastScored[s.suite] = {};
@@ -38,10 +40,10 @@ export function rollingScore({ records, now, current, profiles, reportOnly = [],
       badSlices[key] = (badSlices[key] ?? 0) + 1;
     }
     for (const s of rec.suites ?? []) {
-      if (!hashOf.has(s.suite) || hashOf.get(s.suite) !== s.hash || !(s.cases ?? []).length) continue;
+      if (!hashOf.has(s.suite) || !(s.cases ?? []).length) continue;
       const prev = lastScored[s.suite][rec.profile] ?? -Infinity;
       lastScored[s.suite][rec.profile] = Math.max(prev, rec.createdAt);
-      if (!inWindow) continue;
+      if (!inWindow || hashOf.get(s.suite) !== s.hash) continue;
       const cell = cells[s.suite][rec.profile];
       cell.passes += 1;
       for (const c of s.cases) {
@@ -67,10 +69,13 @@ export function rollingScore({ records, now, current, profiles, reportOnly = [],
       if (!ro.has(p) && (state === 'none' || state === 'partial')) decided = false;
       if (state === 'fail') {
         flag(p, `\`${s.suite}\` is below ${pct(threshold)} on \`${p}\` (${c.passed}/${c.total} runs, ${plural(c.passes, 'pass')})`);
-      } else if (staleArmed && !(lastScored[s.suite][p] > -Infinity)) {
+      } else if (armed(p) && !(lastScored[s.suite][p] > -Infinity)) {
         flag(p, `\`${s.suite}\` has no score on \`${p}\` in the last ${staleHours}h`);
       }
     }
+  }
+  for (const p of profiles) {
+    if (!(first[p] < Infinity)) notes.push(`\`${p}\` has no slice yet`);
   }
   for (const [key, n] of Object.entries(badSlices).sort()) {
     const [p, status] = key.split('\0');
@@ -102,7 +107,7 @@ export function renderReport({ score, profiles, reportOnly = [], threshold, kind
     '',
     ...(suites.length ? [line(head), line(head.map(() => '---')), ...rows.map(line), ''] : ['No suites.', '']),
     ...(score.problems.length ? ['**Failing:**', ...score.problems.map((p) => `- ${p}`), ''] : []),
-    ...(score.notes.length ? ['**Informational (report-only, does not fail):**', ...score.notes.map((n) => `- ${n}`), ''] : []),
+    ...(score.notes.length ? ['**Informational (does not fail):**', ...score.notes.map((n) => `- ${n}`), ''] : []),
     '<sub>⏳ partial: not every case has run in the window yet. — no score in the window. A changed suite starts a fresh score.</sub>',
   ].join('\n');
 }

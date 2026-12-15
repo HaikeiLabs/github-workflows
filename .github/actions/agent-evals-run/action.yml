@@ -66,8 +66,8 @@ inputs:
     description: Kei runtime control plane URL for kei-proxy
     default: ""
   kei-proxy-listen-addr:
-    description: Loopback address for this job's kei-proxy (not the port of a runner-wide daemon)
-    default: 127.0.0.1:8086
+    description: Loopback address for this job's kei-proxy; empty picks a free port, so jobs sharing a host do not collide
+    default: ""
 outputs:
   status:
     description: ok, below, unreachable or error
@@ -93,6 +93,26 @@ runs:
         # Until a step records the outcome, the slice is incomplete.
         jq -n --arg p "$PROFILE" --arg k "$KIND" \
           '{profile:$p, kind:$k, status:"incomplete", message:"the slice ended before recording a result"}' > "$OUT/status.json"
+
+    # Before any credential exists in this job: install scripts of the
+    # grader's dependencies never see the role session or the runtime token.
+    - name: Install the grader
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        RUNNER_DIR: ${{ github.workspace }}/${{ inputs.runner-dir }}
+        AGENT_EXTRAS: ${{ inputs.agent-extras }}
+        SKILL_NPM_PACKAGES: ${{ inputs.skill-npm-packages }}
+      run: |
+        set -euo pipefail
+        if [[ "$KIND" == agent ]]; then
+          [[ "$AGENT_EXTRAS" =~ ^[a-z0-9,_-]*$ ]] || { echo "::error::invalid agent-extras: $AGENT_EXTRAS" >&2; exit 1; }
+          uv venv --quiet "$RUNNER_TEMP/agent-evals-venv"
+          uv pip install --quiet --python "$RUNNER_TEMP/agent-evals-venv/bin/python" "$RUNNER_DIR/python[$AGENT_EXTRAS]"
+        elif [[ -n "$SKILL_NPM_PACKAGES" ]]; then
+          # shellcheck disable=SC2086
+          (cd "$RUNNER_DIR" && npm install --no-save --no-audit --no-fund --silent $SKILL_NPM_PACKAGES)
+        fi
 
     - name: Assume the AWS role
       id: aws
@@ -125,6 +145,10 @@ runs:
         export KEI_RUNTIME_SOCKET_PATH="$base/run/runtime.sock" KEI_RUNTIME_STATE_DIR="$base/state"
         mkdir -p "$base/run" "$KEI_RUNTIME_STATE_DIR"
         command -v kei-proxy >/dev/null || { echo "::error::kei-proxy is not on this runner" >&2; exit 1; }
+        if [[ -z "${KEI_PROXY_LISTEN_ADDR:-}" ]]; then
+          port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+          export KEI_PROXY_LISTEN_ADDR="127.0.0.1:$port"
+        fi
         KEI_RUNTIME_TOKEN=$(uv run --quiet --no-project --with 'boto3==1.40.*' python3 -c '
         import os, boto3
         v = boto3.client("secretsmanager", region_name=os.environ["AWS_REGION"]).get_secret_value(SecretId=os.environ["RUNTIME_SECRET_ID"])
@@ -177,7 +201,13 @@ runs:
           awk -v p="  $PROFILE:" -v k="$1:" '
             $0 == p { in_profile = 1; next }
             in_profile && /^  [^ ]/ { in_profile = 0 }
-            in_profile && $1 == k { print $2; exit }' "$profiles_file"
+            in_profile && $1 == k {
+              v = $0
+              sub(/^[ \t]*[^:]+:[ \t]*/, "", v)   # the key
+              sub(/[ \t]+#.*$/, "", v)             # a trailing comment
+              gsub(/^["\047]|["\047]$/, "", v)    # quotes
+              print v; exit
+            }' "$profiles_file"
         }
         backend=$(field backend)
         jobs=$(field concurrency)
@@ -235,8 +265,6 @@ runs:
         PROFILES_FILE: ${{ steps.probe.outputs.profiles_file }}
         BASE_URL: ${{ steps.probe.outputs.base_url }}
         JOBS: ${{ steps.probe.outputs.jobs }}
-        AGENT_EXTRAS: ${{ inputs.agent-extras }}
-        SKILL_NPM_PACKAGES: ${{ inputs.skill-npm-packages }}
         # The role session (empty without aws-role-arn): the grader reads a
         # model key by reference with the default credential chain.
         ROLE_AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
@@ -244,7 +272,9 @@ runs:
         ROLE_AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
         ROLE_AWS_REGION: ${{ inputs.aws-region }}
       run: |
-        set -uo pipefail
+        # Not -e (the default shell has it): a grader that exits 1 or 2 is a
+        # result to record, and the remaining suites still run.
+        set +e -uo pipefail
         if [[ -n "${ROLE_AWS_ACCESS_KEY_ID:-}" ]]; then
           export AWS_ACCESS_KEY_ID=$ROLE_AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY=$ROLE_AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN=$ROLE_AWS_SESSION_TOKEN
           export AWS_REGION=$ROLE_AWS_REGION AWS_DEFAULT_REGION=$ROLE_AWS_REGION
@@ -270,13 +300,6 @@ runs:
           [[ "$s" =~ ^[A-Za-z0-9._/-]+$ && "$s" != *..* ]] || { echo "::error::invalid suite path: $s" >&2; exit 1; }
         done
 
-        if [[ "$KIND" == agent ]]; then
-          uv venv --quiet "$RUNNER_TEMP/agent-evals-venv"
-          uv pip install --quiet --python "$RUNNER_TEMP/agent-evals-venv/bin/python" "$RUNNER_DIR/python[$AGENT_EXTRAS]"
-        elif [[ -n "$SKILL_NPM_PACKAGES" ]]; then
-          # shellcheck disable=SC2086
-          (cd "$RUNNER_DIR" && npm install --no-save --no-audit --no-fund --silent $SKILL_NPM_PACKAGES)
-        fi
 
         status=ok
         message=""

@@ -32,8 +32,10 @@ export async function listSliceArtifacts({ api, repo, kind, since, maxPages = 20
       if (!parsed || a.expired || parsed.kind !== kind) continue;
       found.push({ id: a.id, runId: a.workflow_run?.id ?? null, createdAt, ...parsed });
     }
-    if (older || list.length < 100) break;
+    if (older || list.length < 100) return found;
   }
+  // Ran out of pages before reaching since: older slices are missing.
+  found.truncated = true;
   return found;
 }
 

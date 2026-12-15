@@ -7,8 +7,6 @@
 const HOUR = 3600 * 1000;
 // Hourly cron runs drift: a slice counts as due this much before its interval.
 const SLACK = 0.75 * HOUR;
-// A rate-limited profile's slice that ran this recently was this hour's.
-const SAME_HOUR = 50 * 60 * 1000;
 
 // "0,8,16" or "12-19,23": UTC hours.
 export function parseHours(spec) {
@@ -44,11 +42,20 @@ const ago = (ms) => `${(ms / HOUR).toFixed(1)}h ago`;
 
 // hours: a Set of UTC hours for a rate-limited profile, else undefined. Such a
 // profile runs one slice in each of its hours (so its passes per day are its
-// hours / its slices), and only guards against a second run in the same hour.
+// hours / its slices), and runs none if a slice of it already finished in
+// this clock hour (a late cron run and the next one). An artifact's time is
+// when its slice ended, so this compares clock hours, not an interval: a
+// slice that started 12:11 and ended 12:40 does not stop the 13:11 run.
 // Other profiles run a slice when it is due: every 24h / passesPerDay.
 export function decideLane({ profile, n, planKey, history, now, hour, hours, passesPerDay }) {
   if (hours && !hours.has(hour)) return { run: false, reason: `hour ${hour} UTC is not one of ${profile}'s hours` };
-  const minGap = hours ? SAME_HOUR : (24 * HOUR) / passesPerDay - SLACK;
+  if (hours) {
+    const thisHour = Math.floor(now / HOUR);
+    const done = history.filter((h) => h.profile === profile && Math.floor(h.createdAt / HOUR) === thisHour)
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    if (done) return { run: false, reason: `slice ${done.k}/${done.n} already ran in hour ${new Date(now).getUTCHours()} UTC` };
+  }
+  const minGap = hours ? 0 : (24 * HOUR) / passesPerDay - SLACK;
   const { k, lastAt } = pickSlice({ profile, n, planKey, history });
   if (lastAt === null) return { run: true, k, reason: `slice ${k}/${n} has not run` };
   if (now - lastAt < minGap) {

@@ -47,5 +47,15 @@ test('decideLane: a rate-limited profile runs only in its hours; the hours set h
   const ran = (h) => [{ profile: 'g', k: 1, n: 1, planKey: 'pk', createdAt: now - h * HOUR }];
   assert.equal(decideLane({ ...base, hour: 6, history: ran(5) }).run, true);
   // A second run in the same hour (a late cron and the next one) does not repeat it.
-  assert.deepEqual(decideLane({ ...base, hour: 6, history: ran(0.5) }), { run: false, reason: 'every slice ran recently: slice 1/1 ran 0.5h ago' });
+  assert.deepEqual(decideLane({ ...base, hour: 6, history: ran(0.1) }), { run: false, reason: 'slice 1/1 already ran in hour 6 UTC' });
+});
+
+test('decideLane: contiguous hours each run a slice, though the artifact time is when the last slice ended', () => {
+  // A slice started 12:11 and uploaded at 12:40; the 13:11 run must still run.
+  const hours = parseHours('12-19');
+  const history = [{ profile: 'g', k: 1, n: 8, planKey: 'pk', createdAt: at('2026-12-15T12:40Z') }];
+  const d = decideLane({ profile: 'g', n: 8, planKey: 'pk', history, now: at('2026-12-15T13:11Z'), hour: 13, hours, passesPerDay: 3 });
+  assert.deepEqual(d, { run: true, k: 2, reason: 'slice 2/8 has not run' });
+  const again = [...history, { profile: 'g', k: 2, n: 8, planKey: 'pk', createdAt: at('2026-12-15T13:30Z') }];
+  assert.equal(decideLane({ profile: 'g', n: 8, planKey: 'pk', history: again, now: at('2026-12-15T13:52Z'), hour: 13, hours, passesPerDay: 3 }).run, false);
 });
