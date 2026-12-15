@@ -24,3 +24,104 @@ jobs:
 ```
 
 Repositories that publish tags without creating GitHub releases can call the workflow from a tag-push workflow using `on: push` with a `tags` filter and pass `github.ref_name` as `tag`.
+
+## Agent evals rotation
+
+Run [Kei](https://haikeilabs.com)-governed agent or skill evals in CI around the clock: a few cases every hour instead of one big nightly sweep. Each repository calls the reusable workflow from its own hourly schedule. Every run takes the next slice of each model profile's work, and the score that counts is the rolling score over the last 24 hours.
+
+Why slices: a nightly sweep starts every suite × model × repeat at once. That bursts provider rate limits, the eval runners' memory, and the runner queue that pull request gates wait on. Slices spread the same work across the day.
+
+### How a run works
+
+1. **plan** lists the slice artifacts of the last 72 hours. For each model profile it splits the suites into `slices` (default 8) and picks the slice that ran longest ago, if one is due. With `passes-per-day: 3` every case of a profile runs about three times a day. Nothing is kept between runs except those artifacts, so a late, dropped or deferred cron run never skips a slice: the next run picks it up.
+2. **slice** runs each picked slice in its own job (`slice (<profile> <k>/<n>)`) and uploads `slice.json` with the result of every case.
+3. **score** adds up all slices of the last 24 hours per suite × profile, writes a table to the run summary, and opens, updates or closes one `Agent evals below 90% (rolling 24h)` issue. A suite × profile is decided once every case has run in the window. A gating profile with no score at all for 36 hours also opens the issue. A changed suite (any file in it) starts a fresh score.
+
+Agent suites (`kind: agent`) are JSON files with `cases[].id`, graded by the agentware eval runner. A slice is a set of whole suites. Skill suites (`kind: skill`) are directories with `evals/evals.json`, graded by a skills runner that takes `--cases`. A slice is a range of cases.
+
+### Model profiles
+
+Model profiles live in `evals/model-profiles.yaml` in the calling repository or in the grader (`profiles-files` sets the search order). A profile names its endpoint by an environment variable (`base_url_env`), never a URL. A `backend: kei` profile names a Kei model profile instead, so the grader gets the model, endpoint and key from a `kei-proxy serve` daemon over a Unix socket, and the run happens as that runtime's Kei agent. The key is read by reference and never stored in the repository or the workflow.
+
+### Kei through GitHub OIDC
+
+For profiles listed in `oidc-profiles`, the slice job:
+
+1. declares `oidc-environment`, which the AWS role's trust policy names,
+2. assumes `aws-role-arn` through GitHub OIDC (no stored AWS keys),
+3. reads the Kei runtime credential `kei-runtime-secret-id` from AWS Secrets Manager with that session,
+4. starts its own `kei-proxy serve` on a socket in the job's temp directory, and points the grader at it.
+
+The session and the credential go only to the steps that need them, never to `GITHUB_ENV`, and are never printed. The runner needs `kei-proxy`, `uv`, `jq` and `curl`. The role should allow only `secretsmanager:GetSecretValue` on the runtime credential and the model keys, and trust only `repo:<owner>/<repo>:environment:<oidc-environment>`.
+
+### Rate-limited profiles
+
+Some providers limit requests per account, not per job. For example, Workers AI allows a model 20 requests a minute for the whole account. Running two eval jobs against it at once, in any repository, ends in HTTP 429.
+
+List such a profile in `rate-limited-profiles` with:
+
+- `hours`: the UTC hours it may run in
+- `slices`: how many slices its work is split into (default 1)
+- `watch`: other repositories that use the same account
+
+It then runs at most one slice per listed hour, and only when no job of that profile is queued or running in this repository or a watched one. A matching job is any job whose name contains `(<profile> `, such as a pull request gate's `eval (<profile> 1/1)` or another rotation's `slice (<profile> 2/9)`. The check runs at plan time and again when the slice job starts. If another job is running, or the check fails, the slice is deferred: no artifact is written, and the profile's next hour runs it.
+
+Give each repository that shares the account its own hours. A run can read the jobs of a public repository with its own token, but not of a private one. So the repositories can't see a private repository's jobs: keep its hours apart from the others, with an empty hour after its block for late cron runs.
+
+Its passes per day are its hours divided by its slices. For example, `"hours": "1,6,11", "slices": 1` runs every case three times a day.
+
+### Calling it
+
+```yaml
+name: Agent evals rotation
+
+on:
+  schedule:
+    - cron: "11 * * * *" # hourly, away from the top of the hour
+  workflow_dispatch:
+    inputs:
+      hour:
+        description: Run as this UTC hour (0-23); empty uses the clock
+        default: ""
+      only-profiles:
+        description: Only these profiles (comma-separated); empty means all
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: agent-evals-rotation
+  cancel-in-progress: false
+
+jobs:
+  rotation:
+    uses: HaikeiLabs/github-workflows/.github/workflows/agent-evals-rotation.yml@<sha>
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+      id-token: write
+    with:
+      workflows-ref: <sha> # the same SHA as in uses
+      kind: agent
+      suites: evals/suites/*.json
+      profiles: '["kei-fast-model", "kei-rate-limited-model"]'
+      rate-limited-profiles: '{"kei-rate-limited-model": {"hours": "1,6,11", "watch": ["<owner>/<other-repo>"]}}'
+      runners: '{"*": "<eval-runner-label>"}'
+      grader-repository: HaikeiLabs/agentware
+      grader-ref: <grader commit sha>
+      agent-extras: evals,aws
+      oidc-profiles: kei-*
+      oidc-environment: <environment>
+      aws-role-arn: ${{ vars.<ROLE_ARN_VARIABLE> }}
+      kei-runtime-secret-id: <secret id of the Kei runtime credential>
+      kei-control-plane-url: <Kei runtime control plane URL>
+      hour: ${{ inputs.hour }}
+      only-profiles: ${{ inputs.only-profiles }}
+```
+
+Pin both `uses` and `workflows-ref` to the same commit SHA. Pin `grader-ref` to a commit SHA too. To try one slice by hand, run the workflow with `hour` set to one of a rate-limited profile's hours and `only-profiles` set to that profile.
+
+The rotation only runs on `schedule` and `workflow_dispatch`, so only the default branch's code reaches your eval runners. Keep a pull request gate for changes, and don't call the rotation from `pull_request_target`.
+
+Tests: `node --test 'tests/agent-evals/*.test.mjs'`.
