@@ -1,0 +1,355 @@
+# Runs one slice of eval suites for one model profile and writes
+# <out-dir>/status.json plus the grader's benchmark.json files.
+#
+# Used by the agent-evals rotation workflow. The checkouts come first: the
+# caller's repository in <repo-dir>, the grader in <runner-dir>.
+#
+# With aws-role-arn set, the job assumes that role through GitHub OIDC (the
+# job needs id-token: write and, for a role that trusts an environment, that
+# environment). With kei-runtime-secret-id also set, it reads that Kei runtime
+# credential with the session, starts its own kei-proxy serve on a socket of
+# this job, and points the grader at it. The session and the credential are
+# passed only to the steps that need them, never to GITHUB_ENV, and are never
+# printed.
+#
+# status.json: ok (every suite at or above threshold), below, unreachable (the
+# model server did not answer: nothing was scored), or error.
+name: agent-evals run
+description: Run one rotation slice of agent or skill eval suites against one model profile
+inputs:
+  kind:
+    description: agent (agentware eval suites) or skill (skill directories with evals/evals.json)
+    required: true
+  profile:
+    description: Model profile name in the profiles file
+    required: true
+  groups-json:
+    description: 'The slice: JSON list of {suite, ids, cases?} (cases: the skills runner''s --cases spec)'
+    required: true
+  repeats:
+    description: Runs per case
+    default: "1"
+  threshold:
+    description: Pass rate a suite needs (0-1)
+    default: "0.90"
+  repo-dir:
+    description: Checkout of the repository under test, relative to the workspace
+    default: _eval/repo
+  runner-dir:
+    description: Checkout of the grader, relative to the workspace
+    default: _eval/runner
+  out-dir:
+    description: Where results go, relative to the workspace
+    default: _eval/out
+  profiles-files:
+    description: Candidate model-profiles files, relative to the workspace; the first that exists is used
+    default: _eval/repo/evals/model-profiles.yaml _eval/runner/evals/model-profiles.yaml
+  agent-extras:
+    description: Extras of the grader's Python package to install (kind agent)
+    default: evals
+  skill-npm-packages:
+    description: Extra npm packages the skills grader loads (kind skill), installed without saving
+    default: ""
+  aws-role-arn:
+    description: AWS role to assume through GitHub OIDC; empty skips AWS
+    default: ""
+  aws-region:
+    description: AWS region of the role session and the secrets
+    default: us-east-1
+  aws-role-duration-seconds:
+    description: Role session length; longer than the slice
+    default: "7200"
+  kei-runtime-secret-id:
+    description: AWS Secrets Manager id of the Kei runtime credential; set to start this job's own kei-proxy
+    default: ""
+  kei-control-plane-url:
+    description: Kei runtime control plane URL for kei-proxy
+    default: ""
+  kei-proxy-listen-addr:
+    description: Loopback address for this job's kei-proxy; empty picks a free port, so jobs sharing a host do not collide
+    default: ""
+outputs:
+  status:
+    description: ok, below, unreachable or error
+    value: ${{ steps.result.outputs.status }}
+runs:
+  using: composite
+  steps:
+    - name: Validate
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        PROFILE: ${{ inputs.profile }}
+        REPEATS: ${{ inputs.repeats }}
+        THRESHOLD: ${{ inputs.threshold }}
+        OUT: ${{ github.workspace }}/${{ inputs.out-dir }}
+      run: |
+        fail() { echo "::error::$1" >&2; exit 1; }
+        [[ "$KIND" == agent || "$KIND" == skill ]] || fail "kind must be agent or skill, got $KIND"
+        [[ "$PROFILE" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || fail "invalid model profile name: $PROFILE"
+        [[ "$REPEATS" =~ ^[1-9][0-9]?$ ]] || fail "repeats must be 1-99, got $REPEATS"
+        [[ "$THRESHOLD" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]] || fail "threshold must be between 0 and 1, got $THRESHOLD"
+        mkdir -p "$OUT"
+        # Until a step records the outcome, the slice is incomplete.
+        jq -n --arg p "$PROFILE" --arg k "$KIND" \
+          '{profile:$p, kind:$k, status:"incomplete", message:"the slice ended before recording a result"}' > "$OUT/status.json"
+
+    # Before any credential exists in this job: install scripts of the
+    # grader's dependencies never see the role session or the runtime token.
+    - name: Install the grader
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        RUNNER_DIR: ${{ github.workspace }}/${{ inputs.runner-dir }}
+        AGENT_EXTRAS: ${{ inputs.agent-extras }}
+        SKILL_NPM_PACKAGES: ${{ inputs.skill-npm-packages }}
+      run: |
+        set -euo pipefail
+        if [[ "$KIND" == agent ]]; then
+          [[ "$AGENT_EXTRAS" =~ ^[a-z0-9,_-]*$ ]] || { echo "::error::invalid agent-extras: $AGENT_EXTRAS" >&2; exit 1; }
+          uv venv --quiet "$RUNNER_TEMP/agent-evals-venv"
+          uv pip install --quiet --python "$RUNNER_TEMP/agent-evals-venv/bin/python" "$RUNNER_DIR/python[$AGENT_EXTRAS]"
+        elif [[ -n "$SKILL_NPM_PACKAGES" ]]; then
+          # shellcheck disable=SC2086
+          (cd "$RUNNER_DIR" && npm install --no-save --no-audit --no-fund --silent $SKILL_NPM_PACKAGES)
+        fi
+
+    - name: Assume the AWS role
+      id: aws
+      if: inputs.aws-role-arn != ''
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        role-duration-seconds: ${{ inputs.aws-role-duration-seconds }}
+        output-credentials: true
+        output-env-credentials: false
+
+    - name: Start kei-proxy
+      if: inputs.aws-role-arn != '' && inputs.kei-runtime-secret-id != ''
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+        AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        AWS_DEFAULT_REGION: ${{ inputs.aws-region }}
+        RUNTIME_SECRET_ID: ${{ inputs.kei-runtime-secret-id }}
+        KEI_RUNTIME_CONTROL_PLANE_URL: ${{ inputs.kei-control-plane-url }}
+        KEI_SECRETS_BACKEND: aws-secrets-manager
+        KEI_PROXY_LISTEN_ADDR: ${{ inputs.kei-proxy-listen-addr }}
+      run: |
+        set -euo pipefail
+        umask 077
+        base="$RUNNER_TEMP/agent-evals-kei-proxy"
+        export KEI_RUNTIME_SOCKET_PATH="$base/run/runtime.sock" KEI_RUNTIME_STATE_DIR="$base/state"
+        mkdir -p "$base/run" "$KEI_RUNTIME_STATE_DIR"
+        command -v kei-proxy >/dev/null || { echo "::error::kei-proxy is not on this runner" >&2; exit 1; }
+        if [[ -z "${KEI_PROXY_LISTEN_ADDR:-}" ]]; then
+          port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+          export KEI_PROXY_LISTEN_ADDR="127.0.0.1:$port"
+        fi
+        KEI_RUNTIME_TOKEN=$(uv run --quiet --no-project --with 'boto3==1.40.*' python3 -c '
+        import os, boto3
+        v = boto3.client("secretsmanager", region_name=os.environ["AWS_REGION"]).get_secret_value(SecretId=os.environ["RUNTIME_SECRET_ID"])
+        print(v["SecretString"].strip())')
+        [[ -n "$KEI_RUNTIME_TOKEN" ]] || { echo "::error::the runtime credential secret is empty" >&2; exit 1; }
+        echo "::add-mask::$KEI_RUNTIME_TOKEN"
+        export KEI_RUNTIME_TOKEN
+        # The socket authenticates every call with this credential, so the
+        # grader sends it too: handed over in an owner-only file, not GITHUB_ENV.
+        printf '%s' "$KEI_RUNTIME_TOKEN" > "$base/runtime-token"
+        if ! out=$(kei-proxy runtime bootstrap 2>/dev/null); then
+          echo "::error::kei-proxy runtime bootstrap failed" >&2
+          exit 1
+        fi
+        printf '%s' "$out" | jq -c '{installation_id, status, binding_status, workspace_id: (.workspace_id // null)}'
+        nohup kei-proxy serve >"$base/serve.log" 2>&1 &
+        for _ in $(seq 1 30); do
+          if curl -fsS --unix-socket "$KEI_RUNTIME_SOCKET_PATH" http://localhost/readyz >/dev/null 2>&1; then
+            echo "KEI_RUNTIME_SOCKET_PATH=$KEI_RUNTIME_SOCKET_PATH" >> "$GITHUB_ENV"
+            echo "kei-proxy: serving on $KEI_RUNTIME_SOCKET_PATH"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "::error::kei-proxy serve did not become ready in 30 seconds" >&2
+        exit 1
+
+    # Resolve the profile's endpoint and ask it for its models before running
+    # anything, so a down server is reported as unreachable, never as a score.
+    # A backend: kei profile has no base_url_env: the probe asks the kei-proxy
+    # daemon at KEI_RUNTIME_SOCKET_PATH (this job's, or the runner's) instead.
+    - name: Probe the model server
+      id: probe
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        PROFILE: ${{ inputs.profile }}
+        CANDIDATES: ${{ inputs.profiles-files }}
+        OUT: ${{ github.workspace }}/${{ inputs.out-dir }}
+      run: |
+        profiles_file=""
+        # shellcheck disable=SC2206
+        candidates=( $CANDIDATES )
+        for f in "${candidates[@]}"; do
+          if [[ -f "$GITHUB_WORKSPACE/$f" ]]; then profiles_file="$GITHUB_WORKSPACE/$f"; break; fi
+        done
+        echo "profiles_file=$profiles_file" >> "$GITHUB_OUTPUT"
+        [[ -n "$profiles_file" ]] || { echo "::error::no model-profiles file in: $CANDIDATES" >&2; exit 1; }
+        field() {
+          awk -v p="  $PROFILE:" -v k="$1:" '
+            $0 == p { in_profile = 1; next }
+            in_profile && /^  [^ ]/ { in_profile = 0 }
+            in_profile && $1 == k {
+              v = $0
+              sub(/^[ \t]*[^:]+:[ \t]*/, "", v)   # the key
+              sub(/[ \t]+#.*$/, "", v)             # a trailing comment
+              gsub(/^["\047]|["\047]$/, "", v)    # quotes
+              print v; exit
+            }' "$profiles_file"
+        }
+        backend=$(field backend)
+        jobs=$(field concurrency)
+        if [[ -z "$jobs" ]]; then
+          jobs=1
+          echo "::warning::profile $PROFILE has no concurrency; running one eval at a time" >&2
+        elif [[ ! "$jobs" =~ ^[1-9][0-9]?$ ]]; then
+          echo "::error::profile $PROFILE has an invalid concurrency: $jobs" >&2
+          exit 1
+        fi
+        echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+        if [[ "$backend" == kei ]]; then
+          [[ -n "${KEI_RUNTIME_SOCKET_PATH:-}" ]] || { echo "::error::profile $PROFILE uses backend: kei, but KEI_RUNTIME_SOCKET_PATH is not set (no kei-proxy on this runner or job)" >&2; exit 1; }
+          base_url="unix:$KEI_RUNTIME_SOCKET_PATH"
+          source_name="kei-proxy serve"
+        else
+          env_name=$(field base_url_env)
+          [[ "$env_name" =~ ^EVAL_[A-Z0-9_]+$ ]] || { echo "::error::profile $PROFILE has no EVAL_* base_url_env" >&2; exit 1; }
+          base_url=${!env_name:-}
+          [[ -n "$base_url" ]] || { echo "::error::$env_name is not set on this runner" >&2; exit 1; }
+          base_url=${base_url%/}
+          source_name=$env_name
+        fi
+        if [[ "$base_url" == unix:* ]]; then
+          answers() { curl --silent --show-error --fail --max-time 15 --retry 2 --retry-all-errors --unix-socket "${base_url#unix:}" http://localhost/readyz > /dev/null; }
+        else
+          answers() { curl --silent --show-error --fail --max-time 15 --retry 2 --retry-all-errors "$base_url/models" > /dev/null; }
+        fi
+        if answers; then
+          { echo "reachable=true"; echo "base_url=$base_url"; } >> "$GITHUB_OUTPUT"
+          echo "$PROFILE: $source_name answers"
+        else
+          echo "reachable=false" >> "$GITHUB_OUTPUT"
+          jq -n --arg p "$PROFILE" --arg k "$KIND" --arg m "$source_name did not answer" \
+            '{profile:$p, kind:$k, status:"unreachable", message:$m}' > "$OUT/status.json"
+          echo "::warning::$PROFILE: $source_name did not answer" >&2
+        fi
+
+    # Exit codes: 0 every suite at or above the threshold, 1 below, 2 the
+    # endpoint is unavailable (never scored). A 2 counts as unreachable only if
+    # the server stopped answering since the probe; otherwise it is an error.
+    - name: Run the slice
+      id: run
+      if: steps.probe.outputs.reachable == 'true'
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        PROFILE: ${{ inputs.profile }}
+        GROUPS_JSON: ${{ inputs.groups-json }}
+        REPEATS: ${{ inputs.repeats }}
+        THRESHOLD: ${{ inputs.threshold }}
+        REPO_DIR: ${{ github.workspace }}/${{ inputs.repo-dir }}
+        RUNNER_DIR: ${{ github.workspace }}/${{ inputs.runner-dir }}
+        OUT: ${{ github.workspace }}/${{ inputs.out-dir }}
+        PROFILES_FILE: ${{ steps.probe.outputs.profiles_file }}
+        BASE_URL: ${{ steps.probe.outputs.base_url }}
+        JOBS: ${{ steps.probe.outputs.jobs }}
+        # The role session (empty without aws-role-arn): the grader reads a
+        # model key by reference with the default credential chain.
+        ROLE_AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+        ROLE_AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+        ROLE_AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        ROLE_AWS_REGION: ${{ inputs.aws-region }}
+      run: |
+        # Not -e (the default shell has it): a grader that exits 1 or 2 is a
+        # result to record, and the remaining suites still run.
+        set +e -uo pipefail
+        if [[ -n "${ROLE_AWS_ACCESS_KEY_ID:-}" ]]; then
+          export AWS_ACCESS_KEY_ID=$ROLE_AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY=$ROLE_AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN=$ROLE_AWS_SESSION_TOKEN
+          export AWS_REGION=$ROLE_AWS_REGION AWS_DEFAULT_REGION=$ROLE_AWS_REGION
+        fi
+        unset ROLE_AWS_ACCESS_KEY_ID ROLE_AWS_SECRET_ACCESS_KEY ROLE_AWS_SESSION_TOKEN
+        # This job's kei-proxy accepts only its own installation's credential.
+        token_file="$RUNNER_TEMP/agent-evals-kei-proxy/runtime-token"
+        if [[ -s "$token_file" ]]; then
+          KEI_RUNTIME_TOKEN=$(<"$token_file")
+          export KEI_RUNTIME_TOKEN
+        fi
+        answers() {
+          if [[ "$BASE_URL" == unix:* ]]; then
+            curl --silent --fail --max-time 15 --unix-socket "${BASE_URL#unix:}" http://localhost/readyz > /dev/null
+          else
+            curl --silent --fail --max-time 15 "$BASE_URL/models" > /dev/null
+          fi
+        }
+        mapfile -t suites < <(jq -r '.[].suite' <<<"$GROUPS_JSON")
+        mapfile -t cases < <(jq -r '.[].cases // ""' <<<"$GROUPS_JSON")
+        (( ${#suites[@]} )) || { echo "::error::the slice names no suites" >&2; exit 1; }
+        for s in "${suites[@]}"; do
+          [[ "$s" =~ ^[A-Za-z0-9._/-]+$ && "$s" != *..* ]] || { echo "::error::invalid suite path: $s" >&2; exit 1; }
+        done
+
+
+        status=ok
+        message=""
+        for i in "${!suites[@]}"; do
+          suite=${suites[$i]}
+          slug=$(printf '%s' "$suite" | tr -c 'A-Za-z0-9._-' '_')
+          if [[ "$KIND" == agent ]]; then
+            (cd "$REPO_DIR" && PYTHONPATH="$RUNNER_DIR/python/src" "$RUNNER_TEMP/agent-evals-venv/bin/python" -m haikeilabs.agentware.evals.main \
+              --suite "$suite" --model-profile "$PROFILE" --profiles "$PROFILES_FILE" \
+              --out "$OUT/$slug" --threshold "$THRESHOLD" --jobs "$JOBS" --repeats "$REPEATS")
+            rc=$?
+            [[ $rc != 1 || -f "$OUT/$slug/benchmark.json" ]] || rc=3
+          else
+            name=$(basename "$suite")
+            [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || { echo "::error::invalid skill directory name: $name" >&2; exit 1; }
+            stage="$RUNNER_TEMP/agent-evals-skills/$slug"
+            rm -rf "$stage" && mkdir -p "$stage" && cp -R "$REPO_DIR/$suite" "$stage/$name"
+            range=()
+            [[ -z "${cases[$i]}" ]] || range=(--cases "${cases[$i]}")
+            # --no-baseline: the rotation scores with_skill only.
+            (cd "$RUNNER_DIR" && node scripts/run-evals.mjs --harness opencode --skills-dir "$stage" \
+              --model-profile "$PROFILE" --out "$OUT/$slug" --threshold "$THRESHOLD" \
+              --jobs "$JOBS" --repeats "$REPEATS" --no-baseline "${range[@]}")
+            rc=$?
+          fi
+          case $rc in
+            0) ;;
+            1) [[ "$status" != ok ]] || status=below ;;
+            2)
+              if answers; then
+                status=error; message="the grader exited 2 on $suite although the model server answers"
+                echo "::error::$message" >&2
+              else
+                status=unreachable; message="the model server stopped answering during $suite"; break
+              fi
+              ;;
+            3) status=error; message="the grader exited 1 on $suite without writing benchmark.json (a crash)"; echo "::error::$message" >&2 ;;
+            *) status=error; message="the grader exited $rc on $suite"; echo "::error::$message" >&2 ;;
+          esac
+        done
+        jq -n --arg p "$PROFILE" --arg k "$KIND" --arg s "$status" --arg m "$message" \
+          '{profile:$p, kind:$k, status:$s, message:$m}' > "$OUT/status.json"
+
+    - name: Result
+      id: result
+      if: always()
+      shell: bash
+      env:
+        OUT: ${{ github.workspace }}/${{ inputs.out-dir }}
+      run: |
+        status=$(jq -r '.status // "error"' "$OUT/status.json" 2>/dev/null || echo error)
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+        echo "slice status: $status"
