@@ -129,3 +129,32 @@ Pin both `uses` and `workflows-ref` to the same commit SHA. Pin `grader-ref` to 
 The rotation only runs on `schedule` and `workflow_dispatch`, so only the default branch's code reaches your eval runners. Keep a pull request gate for changes, and don't call the rotation from `pull_request_target`.
 
 Tests: `node --test 'tests/agent-evals/*.test.mjs'`.
+
+## Agent evals: re-run lost shards
+
+`agent-evals-rerun-lost.yml` re-runs an agent-evals run once when one of its eval shards lost its self-hosted runner, so a Spot reclaim or a killed runner does not turn the gate red. It looks at the run that just completed. If the run failed, this was its first attempt, and at least one `eval (...)` job failed because its runner died, it re-runs the failed jobs. A job counts as lost when GitHub annotated it "lost communication with the server" or "received a shutdown signal", or its step ended on exit 130 or 143 without a job timeout. A score failure never triggers a re-run, and a second attempt is never re-run.
+
+"Re-run failed jobs" also re-runs the shards that failed on a score. The agent-evals shard job must therefore reuse the result a shard recorded in an earlier attempt instead of running it again (the "Reuse this shard's earlier result" step in HaikeiLabs/kei `docs/agent-evals/agent-evals.template.yaml`). Only the shards that recorded nothing run again, and a score failure stays a failure.
+
+```yaml
+name: Agent evals re-run lost shards
+
+on:
+  workflow_run:
+    workflows: ["Agent evals"] # the name: of the agent-evals workflow
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun-lost:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    uses: HaikeiLabs/github-workflows/.github/workflows/agent-evals-rerun-lost.yml@<sha>
+    permissions:
+      actions: write
+      checks: read
+    with:
+      workflows-ref: <sha> # the same SHA as in uses
+```
+
+`workflow_run` always runs the default branch's copy of this workflow, and the job runs no repository code and holds no secret.
