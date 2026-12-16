@@ -4,6 +4,7 @@
 //   node cli.mjs gate    re-check a rate-limited profile   -> output deferred
 //   node cli.mjs record  write slice.json for one slice
 //   node cli.mjs score   rolling score, summary and issue
+//   node cli.mjs rerun-lost  re-run an agent-evals run once if a shard's runner died
 // Inputs come from the environment (see the workflow); nothing is printed
 // that a caller did not pass in.
 import fs from 'node:fs';
@@ -15,6 +16,7 @@ import { buildSliceRecord } from './record.mjs';
 import { rollingScore, renderReport } from './rolling.mjs';
 import { syncIssue } from './issue.mjs';
 import { loadUnits } from './units.mjs';
+import { rerunLostShards } from './lost-runners.mjs';
 import { makeApi, setOutput, summary, env } from './github.mjs';
 
 const HOUR = 3600 * 1000;
@@ -137,7 +139,21 @@ async function score() {
   console.log(`issue: ${action}`);
 }
 
-const commands = { plan, gate, record, score };
+// The agent-evals run that just completed (workflow_run), re-run once when an
+// eval shard lost its runner; see lost-runners.mjs.
+async function rerunLost() {
+  const runId = Number(env('EVAL_RUN_ID'));
+  const attempt = Number(env('EVAL_RUN_ATTEMPT'));
+  const maxAttempts = Number(env('EVAL_MAX_ATTEMPTS', '2'));
+  if (!(runId > 0) || !(attempt > 0) || !(maxAttempts > 0)) throw new Error('EVAL_RUN_ID, EVAL_RUN_ATTEMPT and EVAL_MAX_ATTEMPTS must be positive integers');
+  const out = await rerunLostShards({ api: api(), repo: repo(), runId, attempt, conclusion: env('EVAL_RUN_CONCLUSION'), maxAttempts });
+  const url = `${env('GITHUB_SERVER_URL', 'https://github.com')}/${repo()}/actions/runs/${runId}`;
+  const lines = out.lost.map((j) => `- [${j.name}](${j.url}): ${j.message}`);
+  summary([`${out.rerun ? 'Re-ran the failed jobs of' : 'Did not re-run'} [run ${runId}](${url}) attempt ${attempt}: ${out.reason}.`, ...lines].join('\n'));
+  setOutput('rerun', out.rerun);
+}
+
+const commands = { plan, gate, record, score, 'rerun-lost': rerunLost };
 const cmd = process.argv[2];
 if (!commands[cmd]) {
   console.error(`usage: cli.mjs ${Object.keys(commands).join('|')}`);

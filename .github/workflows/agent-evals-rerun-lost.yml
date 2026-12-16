@@ -1,0 +1,82 @@
+# Reusable: re-run an agent-evals run once when one of its eval shards lost
+# its self-hosted runner (Spot reclaim or drain, OOM kill of the runner).
+# Call it from a workflow triggered by workflow_run on the agent-evals
+# workflow, types [completed]; see the README, "Agent evals: re-run lost
+# shards".
+#
+# A shard counts as lost when its job failed and GitHub annotated it "lost
+# communication with the server" or "received a shutdown signal", or its step
+# ended on SIGINT/SIGTERM (exit 130/143) without a job timeout. A score
+# failure never triggers a re-run.
+#
+# The re-run is "re-run failed jobs" of attempt 1 only, so it never loops. It
+# also re-runs the shards that failed on a score: the caller's shard job must
+# reuse the result such a shard recorded in the earlier attempt instead of
+# running it again (HaikeiLabs/kei docs/agent-evals/agent-evals.template.yaml),
+# so a score failure stays a failure.
+#
+# Security: workflow_run runs the caller's default-branch workflow, never a
+# pull request's; this job runs no repository code and holds no secret.
+name: Agent evals re-run lost shards
+
+on:
+  workflow_call:
+    inputs:
+      max-attempts:
+        description: Re-run while the completed attempt is below this (2 = re-run attempt 1 once)
+        type: number
+        default: 2
+      workflows-ref:
+        description: The commit SHA of this repository that the caller pinned in uses (the script comes from it)
+        type: string
+        required: true
+      workflows-repository:
+        description: Repository holding this workflow (a fork changes it)
+        type: string
+        default: HaikeiLabs/github-workflows
+
+permissions: {}
+
+jobs:
+  rerun-lost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # rerun-failed-jobs
+      actions: write
+      # the shard jobs' annotations
+      checks: read
+    steps:
+      - name: Refuse other events
+        if: github.event_name != 'workflow_run'
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          echo "::error::call it from a workflow_run workflow, not $EVENT" >&2
+          exit 1
+
+      - name: Check the pin
+        env:
+          SCRIPTS_REF: ${{ inputs.workflows-ref }}
+        run: |
+          [[ "$SCRIPTS_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::workflows-ref must be the 40-character commit SHA pinned in uses" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.workflows-repository }}
+          ref: ${{ inputs.workflows-ref }}
+          path: _eval/wf
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Re-run the run once if a shard lost its runner
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVAL_RUN_ID: ${{ github.event.workflow_run.id }}
+          EVAL_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EVAL_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          EVAL_MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+        run: node _eval/wf/.github/scripts/agent-evals/cli.mjs rerun-lost
